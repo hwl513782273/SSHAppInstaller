@@ -24,6 +24,14 @@ struct TransferProgress: Equatable {
     let sizeText: String?
 }
 
+// MARK: - 远端操作系统类型（决定远端命令分支与默认路径）
+enum RemoteOS: String {
+    case macOS = "macOS"
+    case windows = "Windows"
+    case linux = "Linux"
+    case unknown = "未知"
+}
+
 // MARK: - SSH 执行核心
 final class SSHClient: ObservableObject {
     @Published var isBusy: Bool = false
@@ -31,6 +39,7 @@ final class SSHClient: ObservableObject {
     @Published var connectionOK: Bool = false
     @Published var toast: ToastInfo? = nil   // 成功浮窗(含显示位置)
     @Published var progress: TransferProgress? = nil   // 安装/上传/下载进度条
+    @Published var remoteOS: RemoteOS = .unknown   // 连接测试成功后探测
     private var toastDismissWork: DispatchWorkItem? = nil
 
     func setProgress(_ label: String, _ value: Double?, sizeText: String? = nil) {
@@ -340,14 +349,59 @@ final class SSHClient: ObservableObject {
         if ok {
             append("✔ 连接成功")
             saveConnection()
+            probeRemoteOS()
         } else {
             append("✗ 连接失败:\(out)")
         }
         return ok
     }
 
+    /// 远端系统探测：Windows 的 sshd 默认 shell 是 cmd.exe，`echo %OS%` 会展开为 Windows_NT，
+    /// POSIX shell 则原样输出字面量 —— 据此区分；POSIX 再用 uname 细分 macOS/Linux。
+    func probeRemoteOS() {
+        let (ok1, out1) = remote("echo %OS%", timeout: 15)
+        let o1 = out1.trimmingCharacters(in: .whitespacesAndNewlines)
+        if ok1, o1.contains("Windows_NT") {
+            remoteOS = .windows
+        } else {
+            let (_, out2) = remote("uname -s", timeout: 15)
+            let u = out2.trimmingCharacters(in: .whitespacesAndNewlines)
+            remoteOS = u.contains("Darwin") ? .macOS : (u.contains("Linux") ? .linux : .unknown)
+        }
+        append("· 远端系统：\(remoteOS.rawValue)")
+    }
+
+    /// 远端默认下载目录（按探测到的系统分支）
+    func defaultRemoteDownloads() -> String {
+        if remoteOS == .windows, !user.isEmpty {
+            return "C:/Users/\(user)/Downloads/"
+        }
+        if user.isEmpty { return "" }
+        return "/Users/\(user)/Downloads/"
+    }
+
+    /// PowerShell 单引号字符串转义（内部单引号翻倍）
+    func shellQuotePS(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "''") + "'"
+    }
+
+    /// PowerShell -EncodedCommand 需要 UTF-16LE Base64（避开 cmd.exe 引号地狱）
+    func encodePSCommand(_ s: String) -> String {
+        var bytes: [UInt8] = []
+        for unit in s.utf16 {
+            let v = UInt16(unit)
+            bytes.append(UInt8(v & 0xFF))
+            bytes.append(UInt8(v >> 8))
+        }
+        return Data(bytes).base64EncodedString()
+    }
+
     // 安装本地软件包到远端 /Applications
     func install(localPath: String) {
+        if remoteOS == .windows {
+            append("✗ 远端是 Windows，不支持安装 macOS 应用（.app/.dmg/.pkg），仅支持双向传文件")
+            return
+        }
         let name = (localPath as NSString).lastPathComponent
         let ext = (name as NSString).pathExtension.lowercased()
         append("▶ 开始安装:\(name)")
@@ -481,6 +535,9 @@ final class SSHClient: ObservableObject {
     /// 默认不列隐藏文件，showHidden=true 时用 -A 包含。
     /// 返回 (是否成功, 条目列表, 真实绝对路径, 错误信息)。
     func remoteList(_ path: String, showHidden: Bool = false) -> (Bool, [RemoteEntry], String, String) {
+        if remoteOS == .windows {
+            return remoteListWindows(path, showHidden: showHidden)
+        }
         let ls = showHidden ? "ls -lAp" : "ls -lp"   // -l 长格式(带文件大小)，POSIX 选项
         let cmd = "cd \(shellQuote(path)) 2>/dev/null && echo __PWD__$(pwd) && \(ls)"
         let (ok, out) = remote(cmd, timeout: 30)
@@ -508,6 +565,44 @@ final class SSHClient: ObservableObject {
             if let arrow = name.range(of: " -> ") { name = String(name[..<arrow.lowerBound]) }  // 符号链接只取链接名
             if name.hasSuffix("/") { name.removeLast() }
             entries.append(RemoteEntry(name: name, isDir: perms.hasPrefix("d"), size: size))
+        }
+        return (true, entries, realPath, "")
+    }
+
+    /// Windows 远端目录列举：PowerShell -EncodedCommand 输出 tab 分隔行
+    /// （__PWD__行 + 每条目 "是否目录\t大小(目录为空)\t名称"），避开 cmd.exe 引号地狱
+    private func remoteListWindows(_ path: String, showHidden: Bool) -> (Bool, [RemoteEntry], String, String) {
+        let force = showHidden ? "-Force " : ""
+        let ps = """
+        $ErrorActionPreference='Stop'; \
+        try { Set-Location -LiteralPath \(shellQuotePS(path)) } catch { Write-Output '__CD_FAIL__'; exit 1 }; \
+        Write-Output ('__PWD__' + (Get-Location).Path); \
+        Get-ChildItem \(force)| ForEach-Object { \
+          $sz = if ($_.PSIsContainer) { '' } else { $_.Length }; \
+          Write-Output ($_.PSIsContainer.ToString() + \"`t\" + $sz + \"`t\" + $_.Name) }
+        """
+        let cmd = "powershell -NoProfile -EncodedCommand \(encodePSCommand(ps))"
+        let (ok, out) = remote(cmd, timeout: 60)
+        guard ok else { return (false, [], "", out) }
+        var realPath = path
+        var entries: [RemoteEntry] = []
+        for raw in out.components(separatedBy: "\n") {
+            let line = raw.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n \u{FEFF}"))
+            guard !line.isEmpty else { continue }
+            if line.hasPrefix("__PWD__") {
+                // Windows 反斜杠路径统一成正斜杠（scp 目标用正斜杠）
+                realPath = String(line.dropFirst("__PWD__".count)).replacingOccurrences(of: "\\", with: "/")
+            } else if line == "__CD_FAIL__" {
+                return (false, [], "", "无法访问 \(path)")
+            } else {
+                let parts = line.components(separatedBy: "\t")
+                guard parts.count >= 3 else { continue }
+                let isDir = parts[0] == "True"
+                let size = isDir ? 0 : (Int64(parts[1]) ?? 0)
+                let name = parts[2...].joined(separator: "\t")
+                guard !name.isEmpty else { continue }
+                entries.append(RemoteEntry(name: name, isDir: isDir, size: size))
+            }
         }
         return (true, entries, realPath, "")
     }
@@ -664,7 +759,8 @@ private struct RemoteFileBrowser: View {
             start = (r as NSString).deletingLastPathComponent
         }
         if start.isEmpty {
-            start = client.user.isEmpty ? "." : "/Users/\(client.user)/Downloads/"
+            let def = client.defaultRemoteDownloads()
+            start = def.isEmpty ? "." : def
         }
         load(start)
     }
@@ -951,7 +1047,8 @@ private struct RemoteBrowserBox: View {
             start = (r as NSString).deletingLastPathComponent
         }
         if start.isEmpty {
-            start = client.user.isEmpty ? "." : "/Users/\(client.user)/Downloads/"
+            let def = client.defaultRemoteDownloads()
+            start = def.isEmpty ? "." : def
         }
         load(start)
     }
@@ -1108,6 +1205,15 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("SSH 连接").font(.headline)
+                if client.remoteOS != .unknown {
+                    Text(client.remoteOS.rawValue)
+                        .font(.caption2)
+                        .fontWeight(.semibold)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.accentColor.opacity(0.15)))
+                        .foregroundStyle(Color.accentColor)
+                }
                 Spacer()
                 Button(action: {
                     client.isBusy = true
@@ -1124,14 +1230,14 @@ struct ContentView: View {
             }
             HStack(spacing: 10) {
                 // 连接参数一改，先前的连接成功状态立即作废（避免换主机后还显示绿勾）
-                TextField("主机 / IP", text: Binding(get: { client.host }, set: { client.host = $0; client.connectionOK = false }))
+                TextField("主机 / IP", text: Binding(get: { client.host }, set: { client.host = $0; client.connectionOK = false; client.remoteOS = .unknown }))
                     .textFieldStyle(.roundedBorder)
-                TextField("端口", text: Binding(get: { client.port }, set: { client.port = $0; client.connectionOK = false }))
+                TextField("端口", text: Binding(get: { client.port }, set: { client.port = $0; client.connectionOK = false; client.remoteOS = .unknown }))
                     .textFieldStyle(.roundedBorder).frame(width: 70)
-                TextField("用户名", text: Binding(get: { client.user }, set: { client.user = $0; client.connectionOK = false }))
+                TextField("用户名", text: Binding(get: { client.user }, set: { client.user = $0; client.connectionOK = false; client.remoteOS = .unknown }))
                     .textFieldStyle(.roundedBorder).frame(width: 120)
             }
-            Picker("认证方式", selection: Binding(get: { client.useKey }, set: { client.useKey = $0; client.connectionOK = false })) {
+            Picker("认证方式", selection: Binding(get: { client.useKey }, set: { client.useKey = $0; client.connectionOK = false; client.remoteOS = .unknown })) {
                 Text("SSH 密钥").tag(true)
                 Text("密码").tag(false)
             }
@@ -1181,7 +1287,8 @@ struct ContentView: View {
                 }) {
                     if client.isBusy { ProgressView().controlSize(.small) } else { Text("安装到远端 /Applications（\(droppedInstalls.count)）").bold() }
                 }
-                .disabled(client.isBusy || droppedInstalls.isEmpty)
+                .disabled(client.isBusy || droppedInstalls.isEmpty || client.remoteOS == .windows)
+                .help(client.remoteOS == .windows ? "远端是 Windows，不支持安装 macOS 应用，请使用传文件" : "")
                 .buttonStyle(.borderedProminent)
             }
         }
@@ -1370,15 +1477,23 @@ struct ContentView: View {
                             ? (NSHomeDirectory() as NSString).appendingPathComponent("Downloads")
                             : transferLocal
                         let items = downloadItems.isEmpty
-                            ? ["/Users/\(client.user)/Downloads/"]
+                            ? [client.defaultRemoteDownloads()]
                             : downloadItems
                         client.isBusy = true
                         Task.detached {
                             if items.count == 1, let r = items.first {
-                                // 单路径：先判断远端路径是文件夹还是文件
-                                let safeR = r.replacingOccurrences(of: "'", with: "'\\''")
-                                let (okDir, outDir) = client.remote("test -d '\(safeR)' && echo __DIR__ || true")
-                                let isDir = okDir && outDir.contains("__DIR__")
+                                // 单路径：先判断远端路径是文件夹还是文件（Windows 用 PowerShell Test-Path）
+                                var isDir = false
+                                if client.remoteOS == .windows {
+                                    let ps = "(Test-Path -LiteralPath \(client.shellQuotePS(r)) -PathType Container)"
+                                    let cmd = "powershell -NoProfile -EncodedCommand \(client.encodePSCommand(ps))"
+                                    let (okDir, outDir) = client.remote(cmd, timeout: 30)
+                                    isDir = okDir && outDir.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().contains("true")
+                                } else {
+                                    let safeR = r.replacingOccurrences(of: "'", with: "'\\''")
+                                    let (okDir, outDir) = client.remote("test -d '\(safeR)' && echo __DIR__ || true")
+                                    isDir = okDir && outDir.contains("__DIR__")
+                                }
                                 if isDir {
                                     // 文件夹:弹二次确认,询问是否下载全部
                                     await MainActor.run {
@@ -1402,7 +1517,7 @@ struct ContentView: View {
                     } else {
                         guard !droppedTransfers.isEmpty else { return }
                         let items = droppedTransfers
-                        let r = uploadRemote.isEmpty ? "/Users/\(client.user)/Downloads/" : uploadRemote
+                        let r = uploadRemote.isEmpty ? client.defaultRemoteDownloads() : uploadRemote
                         client.isBusy = true
                         Task.detached {
                             for p in items { client.transfer(local: p, remote: r, download: false) }
