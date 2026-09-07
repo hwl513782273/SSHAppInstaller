@@ -464,6 +464,11 @@ final class SSHClient: ObservableObject {
     /// Windows 浏览根：虚拟"此电脑"视图，列出所有硬盘
     static let pcRoot = "此电脑"
 
+    /// 是否为 Windows 盘符根（如 "C:/"、"D:"、"E:/"），其上一级应为虚拟"此电脑"视图
+    static func isDriveRoot(_ path: String) -> Bool {
+        path.range(of: #"^[A-Za-z]:/?$"#, options: .regularExpression) != nil
+    }
+
     /// 浏览框初始目录：Windows 显示所有硬盘（虚拟"此电脑"视图）；macOS/Linux 落到下载目录
     func initialBrowsePath() -> String {
         if remoteOS == .windows { return Self.pcRoot }
@@ -781,6 +786,10 @@ private struct RemoteFileBrowser: View {
                     .textFieldStyle(.roundedBorder)
                     .onSubmit { load(pathInput) }
                 Button("前往") { load(pathInput) }
+                if client.remoteOS == .windows {
+                    Button("默认位置") { load(SSHClient.pcRoot) }
+                        .help("回到此电脑（显示所有硬盘）")
+                }
                 Button { up() } label: { Image(systemName: "chevron.up") }
                     .help("上级目录")
                 Button { load(currentPath) } label: { Image(systemName: "arrow.clockwise") }
@@ -889,6 +898,7 @@ private struct RemoteFileBrowser: View {
 
     private func up() {
         if currentPath == SSHClient.pcRoot { return }   // 已在"此电脑"根
+        if SSHClient.isDriveRoot(currentPath) { load(SSHClient.pcRoot); return }  // 盘符根 -> 回此电脑
         let parent = (currentPath as NSString).deletingLastPathComponent
         load(parent.isEmpty ? "/" : parent)
     }
@@ -964,6 +974,12 @@ private struct RemoteBrowserBox: View {
                     .buttonStyle(.borderless)
                     .help("刷新")
                     .disabled(currentPath.isEmpty || loading)
+                if client.remoteOS == .windows {
+                    Button("默认位置") { load(SSHClient.pcRoot) }
+                        .help("回到此电脑（显示所有硬盘）")
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                }
                 Picker("", selection: $viewMode) {
                     ForEach(InstallViewMode.allCases) { m in
                         Image(systemName: m == .icon ? "square.grid.2x2" : "list.bullet").tag(m)
@@ -1178,6 +1194,7 @@ private struct RemoteBrowserBox: View {
 
     private func up() {
         if currentPath == SSHClient.pcRoot { return }   // 已在"此电脑"根
+        if SSHClient.isDriveRoot(currentPath) { load(SSHClient.pcRoot); return }  // 盘符根 -> 回此电脑
         let parent = (currentPath as NSString).deletingLastPathComponent
         load(parent.isEmpty ? "/" : parent)
     }
