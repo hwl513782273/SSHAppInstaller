@@ -209,7 +209,10 @@ final class SSHClient: ObservableObject {
     }
 
     private func scpArgs() -> [String] {
-        var a: [String] = ["-o", "StrictHostKeyChecking=no",
+        // -s 强制 SFTP 子系统协议：绕开 legacy scp 模式（伪 tty 下默认走 legacy，需远端有 /usr/bin/scp，
+        // Windows OpenSSH 7.7 的 scp.exe 在 C:\Windows\System32\OpenSSH\ 下，legacy 走 cmd 解析易在含空格/中文/盘符冒号的路径上挂）
+        var a: [String] = ["-s",
+                           "-o", "StrictHostKeyChecking=no",
                            "-o", "UserKnownHostsFile=/dev/null",
                            "-o", "LogLevel=ERROR",
                            "-r",
