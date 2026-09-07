@@ -40,6 +40,7 @@ final class SSHClient: ObservableObject {
     @Published var toast: ToastInfo? = nil   // 成功浮窗(含显示位置)
     @Published var progress: TransferProgress? = nil   // 安装/上传/下载进度条
     @Published var remoteOS: RemoteOS = .unknown   // 连接测试成功后探测
+    private var windowsDownloadsPath: String = ""  // Windows 探测到的真实下载目录（如 E:/下载）
     private var toastDismissWork: DispatchWorkItem? = nil
 
     func setProgress(_ label: String, _ value: Double?, sizeText: String? = nil) {
@@ -358,11 +359,22 @@ final class SSHClient: ObservableObject {
 
     /// 远端系统探测：Windows 的 sshd 默认 shell 是 cmd.exe，`echo %OS%` 会展开为 Windows_NT，
     /// POSIX shell 则原样输出字面量 —— 据此区分；POSIX 再用 uname 细分 macOS/Linux。
+    /// Windows 顺带探测真实下载目录（用户可能把"下载"重定向到其他盘，如 E:\下载）。
     func probeRemoteOS() {
         let (ok1, out1) = remote("echo %OS%", timeout: 15)
         let o1 = out1.trimmingCharacters(in: .whitespacesAndNewlines)
         if ok1, o1.contains("Windows_NT") {
             remoteOS = .windows
+            // shell:Downloads 是系统认定的下载文件夹，重定向后仍准确
+            let ps = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; " +
+                     "Write-Output ((New-Object -ComObject Shell.Application).NameSpace('shell:Downloads').Self.Path)"
+            let cmd = "powershell -NoProfile -EncodedCommand \(encodePSCommand(ps))"
+            let (_, out) = remote(cmd, timeout: 30)
+            let p = out.trimmingCharacters(in: .whitespacesAndNewlines)
+            if p.contains(":") {
+                windowsDownloadsPath = p.replacingOccurrences(of: "\\", with: "/")
+                append("· Windows 下载目录：\(windowsDownloadsPath)")
+            }
         } else {
             let (_, out2) = remote("uname -s", timeout: 15)
             let u = out2.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -371,10 +383,15 @@ final class SSHClient: ObservableObject {
         append("· 远端系统：\(remoteOS.rawValue)")
     }
 
-    /// 远端默认下载目录（按探测到的系统分支）
+    /// 远端默认下载目录（按探测到的系统分支；Windows 优先用探测到的真实路径）
     func defaultRemoteDownloads() -> String {
-        if remoteOS == .windows, !user.isEmpty {
-            return "C:/Users/\(user)/Downloads/"
+        if remoteOS == .windows {
+            if !windowsDownloadsPath.isEmpty {
+                return windowsDownloadsPath.hasSuffix("/") ? windowsDownloadsPath : windowsDownloadsPath + "/"
+            }
+            if !user.isEmpty {
+                return "C:/Users/\(user)/Downloads/"
+            }
         }
         if user.isEmpty { return "" }
         return "/Users/\(user)/Downloads/"
@@ -574,6 +591,7 @@ final class SSHClient: ObservableObject {
     private func remoteListWindows(_ path: String, showHidden: Bool) -> (Bool, [RemoteEntry], String, String) {
         let force = showHidden ? "-Force " : ""
         let ps = """
+        [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; \
         $ErrorActionPreference='Stop'; \
         try { Set-Location -LiteralPath \(shellQuotePS(path)) } catch { Write-Output '__CD_FAIL__'; exit 1 }; \
         Write-Output ('__PWD__' + (Get-Location).Path); \
