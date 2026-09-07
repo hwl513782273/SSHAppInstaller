@@ -32,6 +32,15 @@ enum RemoteOS: String {
     case unknown = "未知"
 }
 
+// MARK: - 连接历史（主机/IP/用户名自动保存，可下拉切换/删除）
+struct ConnHistoryItem: Codable, Identifiable, Equatable {
+    var id: String { "\(user)@\(host):\(port)" }
+    var host: String
+    var port: String
+    var user: String
+    var useKey: Bool
+}
+
 // MARK: - SSH 执行核心
 final class SSHClient: ObservableObject {
     @Published var isBusy: Bool = false
@@ -40,7 +49,9 @@ final class SSHClient: ObservableObject {
     @Published var toast: ToastInfo? = nil   // 成功浮窗(含显示位置)
     @Published var progress: TransferProgress? = nil   // 安装/上传/下载进度条
     @Published var remoteOS: RemoteOS = .unknown   // 连接测试成功后探测
+    @Published var history: [ConnHistoryItem] = [] // 连接历史（测试连接成功自动保存）
     private var windowsDownloadsPath: String = ""  // Windows 探测到的真实下载目录（如 E:/下载）
+    private var windowsHasDDrive: Bool = false     // Windows 是否存在 D 盘（上传默认落 D 盘）
     private var toastDismissWork: DispatchWorkItem? = nil
 
     func setProgress(_ label: String, _ value: Double?, sizeText: String? = nil) {
@@ -96,7 +107,50 @@ final class SSHClient: ObservableObject {
         if let k = d.string(forKey: "ssh_keyPath") { keyPath = k }
     }
 
-    init() { loadConnection() }
+    init() {
+        loadConnection()
+        loadHistory()
+    }
+
+    // MARK: 连接历史（UserDefaults JSON 数组，去重置顶，上限 20 条）
+    private let historyKey = "conn_history"
+
+    private func loadHistory() {
+        if let d = UserDefaults.standard.data(forKey: historyKey),
+           let arr = try? JSONDecoder().decode([ConnHistoryItem].self, from: d) {
+            history = arr
+        }
+    }
+
+    private func persistHistory() {
+        if let d = try? JSONEncoder().encode(history) {
+            UserDefaults.standard.set(d, forKey: historyKey)
+        }
+    }
+
+    private func addHistory() {
+        let ep = trimmedEndpoint(host: host, user: user, port: port)
+        guard !ep.host.isEmpty, !ep.user.isEmpty else { return }
+        history.removeAll { $0.host == ep.host && $0.port == ep.port && $0.user == ep.user }
+        history.insert(ConnHistoryItem(host: ep.host, port: ep.port, user: ep.user, useKey: useKey), at: 0)
+        if history.count > 20 { history = Array(history.prefix(20)) }
+        persistHistory()
+    }
+
+    func deleteHistory(_ item: ConnHistoryItem) {
+        history.removeAll { $0.id == item.id }
+        persistHistory()
+    }
+
+    /// 切换到某条历史连接（填充全部连接字段，旧连接状态作废）
+    func applyHistory(_ item: ConnHistoryItem) {
+        host = item.host
+        port = item.port
+        user = item.user
+        useKey = item.useKey
+        connectionOK = false
+        remoteOS = .unknown
+    }
 
     private func append(_ s: String) {
         DispatchQueue.main.async {
@@ -350,6 +404,7 @@ final class SSHClient: ObservableObject {
         if ok {
             append("✔ 连接成功")
             saveConnection()
+            addHistory()
             probeRemoteOS()
         } else {
             append("✗ 连接失败:\(out)")
@@ -375,6 +430,12 @@ final class SSHClient: ObservableObject {
                 windowsDownloadsPath = p.replacingOccurrences(of: "\\", with: "/")
                 append("· Windows 下载目录：\(windowsDownloadsPath)")
             }
+            // D 盘存在性（Windows 上传默认落 D 盘）
+            let ps2 = "Write-Output (Test-Path 'D:\\')"
+            let cmd2 = "powershell -NoProfile -EncodedCommand \(encodePSCommand(ps2))"
+            let (_, out2) = remote(cmd2, timeout: 30)
+            windowsHasDDrive = out2.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().contains("true")
+            append("· Windows 上传默认目录：\(windowsHasDDrive ? "D:/" : (windowsDownloadsPath.isEmpty ? "C:/" : windowsDownloadsPath))")
         } else {
             let (_, out2) = remote("uname -s", timeout: 15)
             let u = out2.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -405,6 +466,12 @@ final class SSHClient: ObservableObject {
         if remoteOS == .windows { return Self.pcRoot }
         let d = defaultRemoteDownloads()
         return d.isEmpty ? "." : d
+    }
+
+    /// 上传默认目标目录：Windows 优先 D 盘（无 D 盘回落下载目录）；macOS/Linux 用下载目录
+    func defaultUploadFolder() -> String {
+        if remoteOS == .windows, windowsHasDDrive { return "D:/" }
+        return defaultRemoteDownloads()
     }
 
     /// PowerShell 单引号字符串转义（内部单引号翻倍）
@@ -600,7 +667,7 @@ final class SSHClient: ObservableObject {
     /// （__PWD__行 + 每条目 "是否目录\t大小(目录为空)\t名称"），避开 cmd.exe 引号地狱。
     /// ⚠️ 脚本必须拼成单行：PowerShell 的续行符是反引号而非 \，多行 \ 会解析失败（真机实测）。
     private func remoteListWindows(_ path: String, showHidden: Bool) -> (Bool, [RemoteEntry], String, String) {
-        // 虚拟"此电脑"视图：列出所有硬盘盘符
+        // 虚拟"此电脑"视图：置顶"对方的下载文件夹"，随后列出所有硬盘盘符
         if path == Self.pcRoot {
             let ps = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; " +
                 "Get-PSDrive -PSProvider FileSystem | ForEach-Object { " +
@@ -608,16 +675,19 @@ final class SSHClient: ObservableObject {
             let cmd = "powershell -NoProfile -EncodedCommand \(encodePSCommand(ps))"
             let (ok, out) = remote(cmd, timeout: 30)
             guard ok else { return (false, [], "", out) }
-            var drives: [RemoteEntry] = []
+            var items: [RemoteEntry] = []
+            if !windowsDownloadsPath.isEmpty {
+                items.append(RemoteEntry(name: windowsDownloadsPath, isDir: true, size: 0))
+            }
             for raw in out.components(separatedBy: "\n") {
                 let line = raw.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n \u{FEFF}"))
                 let parts = line.components(separatedBy: "\t")
                 guard parts.count >= 3, parts[0] == "True" else { continue }
                 let name = parts[2...].joined(separator: "\t").replacingOccurrences(of: "\\", with: "/")
                 guard !name.isEmpty else { continue }
-                drives.append(RemoteEntry(name: name, isDir: true, size: 0))
+                items.append(RemoteEntry(name: name, isDir: true, size: 0))
             }
-            return (true, drives, Self.pcRoot, "")
+            return (true, items, Self.pcRoot, "")
         }
         let force = showHidden ? "-Force " : ""
         let ps = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; " +
@@ -1221,6 +1291,7 @@ struct ContentView: View {
     @State private var pendingDownloadRemote: String = ""
     @State private var pendingDownloadLocal: String = ""
     @State private var showRemoteBrowser: Bool = false    // 远端文件浏览器
+    @State private var showConnHistory: Bool = false      // 连接历史弹层
 
     var body: some View {
         // 整体固定布局不可滚动（需求）；日志框自身可滚动；高度靠弹性 TabView 适配
@@ -1249,6 +1320,50 @@ struct ContentView: View {
     }
 
     // MARK: 连接配置
+    // MARK: 连接历史弹层（点击行=切换连接，垃圾桶=删除该条）
+    private var connHistoryList: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("历史连接").font(.headline)
+                Spacer()
+                Text("点击切换 · 桶删除").font(.caption2).foregroundStyle(.secondary)
+            }
+            .padding(10)
+            Divider()
+            List(client.history) { item in
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(item.host).font(.callout).lineLimit(1)
+                        Text("\(item.user)  ·  端口 \(item.port)  ·  \(item.useKey ? "密钥" : "密码")")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        client.applyHistory(item)
+                        showConnHistory = false
+                    } label: {
+                        Image(systemName: "arrow.up.left.circle.fill")
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("切换到此连接")
+                    Button {
+                        client.deleteHistory(item)
+                    } label: {
+                        Image(systemName: "trash")
+                            .foregroundStyle(.red)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("删除此记录")
+                }
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
+            }
+            .listStyle(.plain)
+        }
+        .frame(width: 340, height: min(CGFloat(client.history.count) * 46 + 40, 340))
+    }
+
     private var connectionSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
@@ -1280,6 +1395,17 @@ struct ContentView: View {
                 // 连接参数一改，先前的连接成功状态立即作废（避免换主机后还显示绿勾）
                 TextField("主机 / IP", text: Binding(get: { client.host }, set: { client.host = $0; client.connectionOK = false; client.remoteOS = .unknown }))
                     .textFieldStyle(.roundedBorder)
+                Button {
+                    showConnHistory = true
+                } label: {
+                    Image(systemName: "clock.arrow.circlepath")
+                }
+                .buttonStyle(.borderless)
+                .help("历史连接（点击切换，垃圾桶删除）")
+                .disabled(client.history.isEmpty)
+                .popover(isPresented: $showConnHistory, arrowEdge: .bottom) {
+                    connHistoryList
+                }
                 TextField("端口", text: Binding(get: { client.port }, set: { client.port = $0; client.connectionOK = false; client.remoteOS = .unknown }))
                     .textFieldStyle(.roundedBorder).frame(width: 70)
                 TextField("用户名", text: Binding(get: { client.user }, set: { client.user = $0; client.connectionOK = false; client.remoteOS = .unknown }))
@@ -1565,7 +1691,7 @@ struct ContentView: View {
                     } else {
                         guard !droppedTransfers.isEmpty else { return }
                         let items = droppedTransfers
-                        let r = uploadRemote.isEmpty ? client.defaultRemoteDownloads() : uploadRemote
+                        let r = uploadRemote.isEmpty ? client.defaultUploadFolder() : uploadRemote
                         client.isBusy = true
                         Task.detached {
                             for p in items { client.transfer(local: p, remote: r, download: false) }
