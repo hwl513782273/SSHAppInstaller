@@ -1327,9 +1327,7 @@ struct ContentView: View {
             .padding(.vertical, 12)
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color(NSColor.textBackgroundColor))
-                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .stroke(Color.primary.opacity(0.08), lineWidth: 1))
+                    .fill(Color(NSColor.windowBackgroundColor))
             )
             connectionSection
             Divider()
