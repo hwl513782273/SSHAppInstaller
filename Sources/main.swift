@@ -26,7 +26,7 @@ struct TransferProgress: Equatable {
 
 // MARK: - 远端操作系统类型（决定远端命令分支与默认路径）
 enum RemoteOS: String {
-    case macOS = "macOS"
+    case macOS = "Mac"
     case windows = "Windows"
     case linux = "Linux"
     case unknown = "未知"
@@ -41,7 +41,6 @@ final class SSHClient: ObservableObject {
     @Published var progress: TransferProgress? = nil   // 安装/上传/下载进度条
     @Published var remoteOS: RemoteOS = .unknown   // 连接测试成功后探测
     private var windowsDownloadsPath: String = ""  // Windows 探测到的真实下载目录（如 E:/下载）
-    private var windowsHasDDrive: Bool = false     // Windows 是否存在 D 盘（浏览框默认进 D 盘）
     private var toastDismissWork: DispatchWorkItem? = nil
 
     func setProgress(_ label: String, _ value: Double?, sizeText: String? = nil) {
@@ -376,11 +375,6 @@ final class SSHClient: ObservableObject {
                 windowsDownloadsPath = p.replacingOccurrences(of: "\\", with: "/")
                 append("· Windows 下载目录：\(windowsDownloadsPath)")
             }
-            // D 盘存在性（Windows 浏览框默认进 D 盘）
-            let ps2 = "Write-Output (Test-Path 'D:\\')"
-            let cmd2 = "powershell -NoProfile -EncodedCommand \(encodePSCommand(ps2))"
-            let (_, out2) = remote(cmd2, timeout: 30)
-            windowsHasDDrive = out2.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().contains("true")
         } else {
             let (_, out2) = remote("uname -s", timeout: 15)
             let u = out2.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -403,9 +397,12 @@ final class SSHClient: ObservableObject {
         return "/Users/\(user)/Downloads/"
     }
 
-    /// 浏览框初始目录：Windows 有 D 盘则默认进 D 盘（用户偏好），否则落到下载目录
+    /// Windows 浏览根：虚拟"此电脑"视图，列出所有硬盘
+    static let pcRoot = "此电脑"
+
+    /// 浏览框初始目录：Windows 显示所有硬盘（虚拟"此电脑"视图）；macOS/Linux 落到下载目录
     func initialBrowsePath() -> String {
-        if remoteOS == .windows, windowsHasDDrive { return "D:/" }
+        if remoteOS == .windows { return Self.pcRoot }
         let d = defaultRemoteDownloads()
         return d.isEmpty ? "." : d
     }
@@ -603,6 +600,25 @@ final class SSHClient: ObservableObject {
     /// （__PWD__行 + 每条目 "是否目录\t大小(目录为空)\t名称"），避开 cmd.exe 引号地狱。
     /// ⚠️ 脚本必须拼成单行：PowerShell 的续行符是反引号而非 \，多行 \ 会解析失败（真机实测）。
     private func remoteListWindows(_ path: String, showHidden: Bool) -> (Bool, [RemoteEntry], String, String) {
+        // 虚拟"此电脑"视图：列出所有硬盘盘符
+        if path == Self.pcRoot {
+            let ps = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; " +
+                "Get-PSDrive -PSProvider FileSystem | ForEach-Object { " +
+                "Write-Output (\"True`t`t\" + $_.Name + ':\\') }"
+            let cmd = "powershell -NoProfile -EncodedCommand \(encodePSCommand(ps))"
+            let (ok, out) = remote(cmd, timeout: 30)
+            guard ok else { return (false, [], "", out) }
+            var drives: [RemoteEntry] = []
+            for raw in out.components(separatedBy: "\n") {
+                let line = raw.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n \u{FEFF}"))
+                let parts = line.components(separatedBy: "\t")
+                guard parts.count >= 3, parts[0] == "True" else { continue }
+                let name = parts[2...].joined(separator: "\t").replacingOccurrences(of: "\\", with: "/")
+                guard !name.isEmpty else { continue }
+                drives.append(RemoteEntry(name: name, isDir: true, size: 0))
+            }
+            return (true, drives, Self.pcRoot, "")
+        }
         let force = showHidden ? "-Force " : ""
         let ps = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; " +
             "$ErrorActionPreference='Stop'; " +
@@ -778,7 +794,8 @@ private struct RemoteFileBrowser: View {
     }
 
     func join(_ dir: String, _ name: String) -> String {
-        dir.hasSuffix("/") ? dir + name : dir + "/" + name
+        if dir == SSHClient.pcRoot { return name }   // "此电脑"根下选中的就是盘符本身
+        return dir.hasSuffix("/") ? dir + name : dir + "/" + name
     }
 
     // 初始目录：已有输入像文件（带扩展名）则落到其父目录；为空则默认落到对方的下载目录
@@ -795,6 +812,7 @@ private struct RemoteFileBrowser: View {
     }
 
     private func up() {
+        if currentPath == SSHClient.pcRoot { return }   // 已在"此电脑"根
         let parent = (currentPath as NSString).deletingLastPathComponent
         load(parent.isEmpty ? "/" : parent)
     }
@@ -1066,7 +1084,8 @@ private struct RemoteBrowserBox: View {
     }
 
     func join(_ dir: String, _ name: String) -> String {
-        dir.hasSuffix("/") ? dir + name : dir + "/" + name
+        if dir == SSHClient.pcRoot { return name }   // "此电脑"根下选中的就是盘符本身
+        return dir.hasSuffix("/") ? dir + name : dir + "/" + name
     }
 
     private func initialLoad() {
@@ -1082,6 +1101,7 @@ private struct RemoteBrowserBox: View {
     }
 
     private func up() {
+        if currentPath == SSHClient.pcRoot { return }   // 已在"此电脑"根
         let parent = (currentPath as NSString).deletingLastPathComponent
         load(parent.isEmpty ? "/" : parent)
     }
