@@ -41,6 +41,7 @@ final class SSHClient: ObservableObject {
     @Published var progress: TransferProgress? = nil   // 安装/上传/下载进度条
     @Published var remoteOS: RemoteOS = .unknown   // 连接测试成功后探测
     private var windowsDownloadsPath: String = ""  // Windows 探测到的真实下载目录（如 E:/下载）
+    private var windowsHasDDrive: Bool = false     // Windows 是否存在 D 盘（浏览框默认进 D 盘）
     private var toastDismissWork: DispatchWorkItem? = nil
 
     func setProgress(_ label: String, _ value: Double?, sizeText: String? = nil) {
@@ -375,6 +376,11 @@ final class SSHClient: ObservableObject {
                 windowsDownloadsPath = p.replacingOccurrences(of: "\\", with: "/")
                 append("· Windows 下载目录：\(windowsDownloadsPath)")
             }
+            // D 盘存在性（Windows 浏览框默认进 D 盘）
+            let ps2 = "Write-Output (Test-Path 'D:\\')"
+            let cmd2 = "powershell -NoProfile -EncodedCommand \(encodePSCommand(ps2))"
+            let (_, out2) = remote(cmd2, timeout: 30)
+            windowsHasDDrive = out2.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().contains("true")
         } else {
             let (_, out2) = remote("uname -s", timeout: 15)
             let u = out2.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -395,6 +401,13 @@ final class SSHClient: ObservableObject {
         }
         if user.isEmpty { return "" }
         return "/Users/\(user)/Downloads/"
+    }
+
+    /// 浏览框初始目录：Windows 有 D 盘则默认进 D 盘（用户偏好），否则落到下载目录
+    func initialBrowsePath() -> String {
+        if remoteOS == .windows, windowsHasDDrive { return "D:/" }
+        let d = defaultRemoteDownloads()
+        return d.isEmpty ? "." : d
     }
 
     /// PowerShell 单引号字符串转义（内部单引号翻倍）
@@ -587,18 +600,17 @@ final class SSHClient: ObservableObject {
     }
 
     /// Windows 远端目录列举：PowerShell -EncodedCommand 输出 tab 分隔行
-    /// （__PWD__行 + 每条目 "是否目录\t大小(目录为空)\t名称"），避开 cmd.exe 引号地狱
+    /// （__PWD__行 + 每条目 "是否目录\t大小(目录为空)\t名称"），避开 cmd.exe 引号地狱。
+    /// ⚠️ 脚本必须拼成单行：PowerShell 的续行符是反引号而非 \，多行 \ 会解析失败（真机实测）。
     private func remoteListWindows(_ path: String, showHidden: Bool) -> (Bool, [RemoteEntry], String, String) {
         let force = showHidden ? "-Force " : ""
-        let ps = """
-        [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; \
-        $ErrorActionPreference='Stop'; \
-        try { Set-Location -LiteralPath \(shellQuotePS(path)) } catch { Write-Output '__CD_FAIL__'; exit 1 }; \
-        Write-Output ('__PWD__' + (Get-Location).Path); \
-        Get-ChildItem \(force)| ForEach-Object { \
-          $sz = if ($_.PSIsContainer) { '' } else { $_.Length }; \
-          Write-Output ($_.PSIsContainer.ToString() + \"`t\" + $sz + \"`t\" + $_.Name) }
-        """
+        let ps = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; " +
+            "$ErrorActionPreference='Stop'; " +
+            "try { Set-Location -LiteralPath \(shellQuotePS(path)) } catch { Write-Output '__CD_FAIL__'; exit 1 }; " +
+            "Write-Output ('__PWD__' + (Get-Location).Path); " +
+            "Get-ChildItem \(force)| ForEach-Object { " +
+            "$sz = if ($_.PSIsContainer) { '' } else { $_.Length }; " +
+            "Write-Output ($_.PSIsContainer.ToString() + \"`t\" + $sz + \"`t\" + $_.Name) }"
         let cmd = "powershell -NoProfile -EncodedCommand \(encodePSCommand(ps))"
         let (ok, out) = remote(cmd, timeout: 60)
         guard ok else { return (false, [], "", out) }
@@ -777,8 +789,7 @@ private struct RemoteFileBrowser: View {
             start = (r as NSString).deletingLastPathComponent
         }
         if start.isEmpty {
-            let def = client.defaultRemoteDownloads()
-            start = def.isEmpty ? "." : def
+            start = client.initialBrowsePath()
         }
         load(start)
     }
@@ -1065,8 +1076,7 @@ private struct RemoteBrowserBox: View {
             start = (r as NSString).deletingLastPathComponent
         }
         if start.isEmpty {
-            let def = client.defaultRemoteDownloads()
-            start = def.isEmpty ? "." : def
+            start = client.initialBrowsePath()
         }
         load(start)
     }
