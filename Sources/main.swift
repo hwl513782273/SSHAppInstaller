@@ -695,13 +695,16 @@ final class SSHClient: ObservableObject {
         let force = showHidden ? "-Force " : ""
         let ps = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; " +
             "$ErrorActionPreference='Stop'; " +
+            "$WarningPreference='SilentlyContinue'; " +
+            "$InformationPreference='SilentlyContinue'; " +
+            "$ProgressPreference='SilentlyContinue'; " +
             "try { Set-Location -LiteralPath \(shellQuotePS(path)) } catch { Write-Output '__CD_FAIL__'; exit 1 }; " +
             "Write-Output ('__PWD__' + (Get-Location).Path); " +
             "Get-ChildItem \(force)| ForEach-Object { " +
             "$sz = if ($_.PSIsContainer) { '' } else { $_.Length }; " +
             "Write-Output ($_.PSIsContainer.ToString() + \"`t\" + $sz + \"`t\" + $_.Name) }"
         let cmd = "powershell -NoProfile -EncodedCommand \(encodePSCommand(ps))"
-        let (ok, out) = remote(cmd, timeout: 60)
+        let (ok, out) = remote(cmd, timeout: 180)   // 首连 PowerShell 需 .NET 模块预热,放宽超时避免 __CD_FAIL__
         guard ok else { return (false, [], "", out) }
         var realPath = path
         var entries: [RemoteEntry] = []
@@ -1320,6 +1323,12 @@ struct ContentView: View {
             }
         }
         .animation(.easeInOut(duration: 0.25), value: client.toast)
+        .onAppear {
+            // 安装/更新后自动弹出关于界面验证版权（OPEN_ABOUT=1 触发，避免依赖辅助功能授权）
+            if ProcessInfo.processInfo.environment["OPEN_ABOUT"] != nil {
+                NSApplication.shared.orderFrontStandardAboutPanel(options: [:])
+            }
+        }
     }
 
     // MARK: 连接配置
@@ -1792,8 +1801,8 @@ struct ContentView: View {
     // MARK: 文件选择
     private func chooseFile(allowDir: Bool = false) -> String? {
         let panel = NSOpenPanel()
-        panel.canChooseFiles = !allowDir
-        panel.canChooseDirectories = allowDir
+        panel.canChooseFiles = true            // 始终允许选文件（修复上传界面选不中文件）
+        panel.canChooseDirectories = allowDir  // 传文件场景同时允许选文件夹
         panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let url = panel.url {
             return url.path
