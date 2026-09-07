@@ -1283,6 +1283,7 @@ private enum InstallViewMode: String, CaseIterable, Identifiable {
 
 struct ContentView: View {
     @StateObject private var client = SSHClient()
+    private let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0"
     @State private var droppedInstalls: [String] = []
     @State private var transferLocal: String = ""
     @State private var uploadRemote: String = ""      // 上传目标路径(远端)，与下载路径相互独立
@@ -1302,6 +1303,29 @@ struct ContentView: View {
     var body: some View {
         // 整体固定布局不可滚动（需求）；日志框自身可滚动；高度靠弹性 TabView 适配
         VStack(alignment: .leading, spacing: 10) {
+            // 顶部品牌头：左上角图标+应用名+版本号，右上角关于按钮（macos-app-header 规范）
+            HStack(spacing: 10) {
+                if let img = NSImage(named: NSImage.Name("AppIcon")) {
+                    Image(nsImage: img)
+                        .resizable()
+                        .frame(width: 36, height: 36)
+                        .cornerRadius(8)
+                }
+                Text("SSH App Installer")
+                    .font(.title2.bold())
+                Text("v\(appVersion)")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button(action: { NSApplication.shared.orderFrontStandardAboutPanel(options: [:]) }) {
+                    Image(systemName: "info.circle")
+                }
+                .buttonStyle(.borderless)
+                .help("关于")
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(Color(NSColor.windowBackgroundColor))
             connectionSection
             Divider()
             TabView {
